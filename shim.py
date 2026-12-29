@@ -2,6 +2,7 @@
 
 Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x)
 and forwards all other requests to the upstream mcpo server unchanged.
+An optional API key (API_KEY env var) guards every endpoint except "/".
 """
 import json
 import os
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 
 UPSTREAM = os.environ.get("UPSTREAM", "http://192.168.50.105:8001/homeassistant")
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
+API_KEY = os.environ.get("API_KEY", "")
 
 app = FastAPI(title="mcpo-openapi-converter (3.1.0 -> 3.0.3)")
 
@@ -49,6 +51,26 @@ def downgrade_31_to_30(spec: dict) -> dict:
     fix(spec)
     text = json.dumps(spec).replace("#/$defs/", "#/components/definitions/")
     return json.loads(text)
+
+
+def _presented_token(request: Request) -> str:
+    """Extract the API token from X-API-Key or an Authorization: Bearer header."""
+    hdr = request.headers.get("x-api-key", "")
+    if hdr:
+        return hdr.strip()
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+@app.middleware("http")
+async def api_key_guard(request: Request, call_next):
+    # Require the configured API key on every endpoint except the health check.
+    if API_KEY and request.url.path != "/":
+        if _presented_token(request) != API_KEY:
+            return Response(content="Unauthorized", status_code=401)
+    return await call_next(request)
 
 
 @app.get("/")

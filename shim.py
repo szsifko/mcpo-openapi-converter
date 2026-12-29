@@ -2,7 +2,8 @@
 
 Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x)
 and forwards all other requests to the upstream mcpo server unchanged.
-An optional API key (API_KEY env var) guards every endpoint except "/".
+An optional API key (API_KEY env var) guards every endpoint except "/"; when set, the
+same key is also presented to the upstream server so chained setups keep working.
 """
 import json
 import os
@@ -83,8 +84,9 @@ async def get_openapi():
     now = time.time()
     if CACHE_TTL > 0 and _cache["spec"] and now - _cache["ts"] < CACHE_TTL:
         return JSONResponse(_cache["spec"])
+    headers = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
     async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get(f"{UPSTREAM}/openapi.json")
+        r = await client.get(f"{UPSTREAM}/openapi.json", headers=headers)
         r.raise_for_status()
         spec = downgrade_31_to_30(r.json())
     _cache["ts"], _cache["spec"] = now, spec

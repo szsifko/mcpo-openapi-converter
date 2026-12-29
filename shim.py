@@ -17,7 +17,9 @@ UPSTREAM = os.environ.get("UPSTREAM", "http://192.168.50.105:8001/homeassistant"
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
 API_KEY = os.environ.get("API_KEY", "")
 
-app = FastAPI(title="mcpo-openapi-converter (3.1.0 -> 3.0.3)")
+# openapi_url=None disables FastAPI's built-in 3.1.x schema route so our own
+# /openapi.json handler (static conversion of the upstream spec) wins.
+app = FastAPI(title="mcpo-openapi-converter (3.1.0 -> 3.0.3)", openapi_url=None)
 
 _cache = {"ts": 0.0, "spec": None}
 

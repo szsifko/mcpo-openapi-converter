@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Report the heaviest parameter schemas in an OpenAPI spec, largest first.
+"""Report the heaviest blocks in an OpenAPI spec, largest first.
 
 Curation without a live spec is guesswork - this shows where the tokens actually sit,
-so you can decide which parameter gets trimmed next.
+so you can decide which parameter gets trimmed next. Local $ref chains are followed,
+otherwise every parameter of a mcpo spec would be hidden behind
+"#/components/schemas/<Tool>_form_model".
 
 Usage:
     python tools/analyze_spec.py http://127.0.0.1:9099/openapi.json \
         --header "Authorization: Bearer <key>" --top 25
-    python tools/analyze_spec.py spec.json
+    python tools/analyze_spec.py spec.json --sections
 
-The size is the serialized JSON length of each parameter schema, which is what ends up
-in the model prompt. The token column is a rough estimate (chars / 4).
+The size is the serialized JSON length of each block, which is what ends up in the
+model prompt. The token column is a rough estimate (chars / 4).
 """
 import argparse
 import json
@@ -27,14 +29,34 @@ def load(source: str, headers: dict) -> dict:
         return json.load(handle)
 
 
-def sub_schemas(node, prefix=""):
+def deref(node, spec: dict):
+    """Follow local $ref chains and return the concrete node."""
+    seen = set()
+    while isinstance(node, dict):
+        ref = node.get("$ref")
+        if not isinstance(ref, str) or not ref.startswith("#/") or ref in seen:
+            break
+        seen.add(ref)
+        target = spec
+        for part in ref[2:].split("/"):
+            target = target.get(part) if isinstance(target, dict) else None
+            if target is None:
+                break
+        if not isinstance(target, dict):
+            break
+        node = target
+    return node
+
+
+def sub_schemas(node, spec: dict, prefix=""):
     """Yield (dotted_name, schema_node) for every property below node."""
+    node = deref(node, spec)
     if not isinstance(node, dict):
         return
     for name, child in (node.get("properties") or {}).items():
         dotted = f"{prefix}.{name}" if prefix else name
         yield dotted, child
-        yield from sub_schemas(child, dotted)
+        yield from sub_schemas(child, spec, dotted)
 
 
 def iter_params(spec: dict):
@@ -51,12 +73,13 @@ def iter_params(spec: dict):
                 .get("application/json", {})
                 .get("schema")
             )
-            for dotted, node in sub_schemas(schema or {}):
+            for dotted, node in sub_schemas(schema or {}, spec):
                 yield tool, dotted, node
 
 
-def summary(node) -> str:
-    """Short label for a schema node: enum size, type, or the number of keys."""
+def summary(node, spec: dict) -> str:
+    """Short label for a schema node: enum size, type, or the resolution result."""
+    node = deref(node, spec)
     if isinstance(node, dict):
         values = node.get("enum")
         if isinstance(values, list):
@@ -65,10 +88,27 @@ def summary(node) -> str:
     return type(node).__name__
 
 
+def section_sizes(spec: dict):
+    """Yield (label, char_count) for the coarse sections of the spec."""
+    for path, item in (spec.get("paths") or {}).items():
+        yield f"paths{path}", len(json.dumps(item))
+    components = spec.get("components") or {}
+    for name, pool in components.items():
+        yield f"components.{name}", len(json.dumps(pool))
+    for key in ("info", "servers", "security", "tags"):
+        if key in spec:
+            yield key, len(json.dumps(spec[key]))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="spec URL or local file path")
     parser.add_argument("--top", type=int, default=25, help="rows to print (default 25)")
+    parser.add_argument(
+        "--sections",
+        action="store_true",
+        help="also rank whole operations and components instead of parameters only",
+    )
     parser.add_argument(
         "--header",
         action="append",
@@ -83,30 +123,37 @@ def main() -> None:
         headers[key.strip()] = value.strip()
 
     spec = load(args.source, headers)
+    total_spec = len(json.dumps(spec))
+
     rows = sorted(
         (
-            (len(json.dumps(node)), tool, dotted, summary(node))
+            (len(json.dumps(node)), tool, dotted, summary(node, spec))
             for tool, dotted, node in iter_params(spec)
         ),
         reverse=True,
     )
-    if not rows:
+    if rows:
+        print(f"{'chars':>6}  {'~tok':>5}  parameter")
+        for size, tool, dotted, label in rows[: args.top]:
+            print(f"{size:>6}  {size // 4:>5}  {tool}.{dotted}  {label}")
+        total = sum(row[0] for row in rows)
+        print(
+            f"\nparams: {total} chars (~{total // 4} tokens) "
+            f"across {len(rows)} params in {len(spec.get('paths', {}))} tools"
+        )
+        enums = [row for row in rows if row[3].startswith("enum(")]
+        if enums:
+            biggest = enums[0]
+            print(f"biggest enum: {biggest[1]}.{biggest[2]} {biggest[3]}")
+    else:
         print("no parameters found - is this the right spec?")
-        return
 
-    print(f"{'chars':>6}  {'~tok':>5}  parameter")
-    for size, tool, dotted, label in rows[: args.top]:
-        print(f"{size:>6}  {size // 4:>5}  {tool}.{dotted}  {label}")
+    if args.sections:
+        print(f"\n{'chars':>6}  {'~tok':>5}  section")
+        for label, size in sorted(section_sizes(spec), key=lambda row: -row[1])[: args.top]:
+            print(f"{size:>6}  {size // 4:>5}  {label}")
 
-    total = sum(row[0] for row in rows)
-    print(
-        f"\ntotal param schema: {total} chars (~{total // 4} tokens) "
-        f"across {len(rows)} params in {len(spec.get('paths', {}))} tools"
-    )
-    enums = [row for row in rows if row[3].startswith("enum(")]
-    if enums:
-        biggest = enums[0]
-        print(f"biggest enum: {biggest[1]}.{biggest[2]} {biggest[3]}")
+    print(f"\nwhole spec: {total_spec} chars (~{total_spec // 4} tokens)")
 
 
 if __name__ == "__main__":

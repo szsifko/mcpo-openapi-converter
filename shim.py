@@ -1,9 +1,9 @@
 """OpenAPI 3.1 -> 3.0.3 converter and tool-curating proxy for the Home Assistant MCP schema.
 
 Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x),
-trims the exposed tool set (TOOLS_ALLOW / TOOLS_DENY) and rewrites tool and parameter
-descriptions from descriptions.py, then forwards all other requests to the upstream
-mcpo server unchanged.
+trims the exposed tool set (TOOLS_ALLOW / TOOLS_DENY plus the built-in defaults), trims
+enum lists and rewrites tool and parameter descriptions from descriptions.py, then
+forwards all other requests to the upstream mcpo server unchanged.
 
 An optional API key (API_KEY env var) guards every endpoint except "/"; when set, the
 same key is also presented to the upstream server so chained setups keep working.
@@ -27,10 +27,22 @@ from descriptions import TOOL_OVERLAY
 UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
 API_KEY = os.environ.get("API_KEY", "")
-TOOLS_ALLOW = {t.strip() for t in os.environ.get("TOOLS_ALLOW", "").split(",") if t.strip()}
-TOOLS_DENY = {t.strip() for t in os.environ.get("TOOLS_DENY", "").split(",") if t.strip()}
 OVERRIDE_DESCRIPTIONS = os.environ.get("OVERRIDE_DESCRIPTIONS", "1") == "1"
 DROP_SERVERS = os.environ.get("DROP_SERVERS", "0") == "1"
+ENUM_MAX = int(os.environ.get("ENUM_MAX", "0"))  # 0 = only curated lists are trimmed
+
+# Tools this household has no use for. Kept out of the spec and refused by the proxy
+# by default; TOOLS_ALLOW overrides this list, TOOLS_DENY only adds to it.
+DEFAULT_TOOLS_DENY = {
+    "HassCancelAllTimers",
+    "HassStopMoving",
+    "HassVacuumReturnToBase",
+}
+
+TOOLS_ALLOW = {t.strip() for t in os.environ.get("TOOLS_ALLOW", "").split(",") if t.strip()}
+TOOLS_DENY = DEFAULT_TOOLS_DENY | {
+    t.strip() for t in os.environ.get("TOOLS_DENY", "").split(",") if t.strip()
+}
 
 
 @asynccontextmanager
@@ -51,7 +63,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-_cache = {"ts": 0.0, "spec": None}
+_cache = {"ts": 0.0, "spec": None, "stats": {}}
 
 
 def _tool_name(path: str) -> str:
@@ -69,8 +81,6 @@ def _is_denied(path: str) -> bool:
 
 def _filter_tools(spec: dict) -> None:
     """Remove blocked tools from the exposed spec."""
-    if not TOOLS_ALLOW and not TOOLS_DENY:
-        return
     paths = spec.get("paths", {})
     for path in [p for p in paths if _is_denied(p)]:
         del paths[path]
@@ -171,6 +181,57 @@ def _apply_overlay(spec: dict) -> None:
                 _relabel_params(operation, params)
 
 
+def _inline_enum(prop: dict) -> None:
+    """Move an oversized enum into the description and drop the list itself."""
+    values = ", ".join(str(v) for v in prop.pop("enum"))
+    note = f"One of: {values}."
+    existing = prop.get("description")
+    prop["description"] = f"{existing} {note}".strip() if existing else note
+
+
+def _trim_enums_in(node, curated: dict, counters: dict) -> None:
+    """Trim enum lists: curated subsets win, oversized leftovers are inlined."""
+    if isinstance(node, dict):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name, prop in properties.items():
+                if not isinstance(prop, dict):
+                    continue
+                values = prop.get("enum")
+                if not isinstance(values, list):
+                    continue
+                keep = curated.get(name)
+                if keep:
+                    trimmed = [v for v in values if v in keep]
+                    if trimmed:  # never empty a curated enum by accident
+                        prop["enum"] = trimmed
+                        counters["enums_trimmed"] = counters.get("enums_trimmed", 0) + (
+                            len(values) - len(trimmed)
+                        )
+                elif ENUM_MAX and len(values) > ENUM_MAX:
+                    _inline_enum(prop)
+                    counters["enums_inlined"] = counters.get("enums_inlined", 0) + 1
+        for value in list(node.values()):
+            _trim_enums_in(value, curated, counters)
+    elif isinstance(node, list):
+        for item in node:
+            _trim_enums_in(item, curated, counters)
+
+
+def _apply_enums(spec: dict) -> dict:
+    """Apply curated enum subsets to every operation, return change counters."""
+    counters: dict = {}
+    for path, item in spec.get("paths", {}).items():
+        overlay = TOOL_OVERLAY.get(_tool_name(path)) or {}
+        curated = overlay.get("enums") or {}
+        if not isinstance(item, dict):
+            continue
+        for operation in item.values():
+            if isinstance(operation, dict):
+                _trim_enums_in(operation, curated, counters)
+    return counters
+
+
 def downgrade_31_to_30(spec: dict) -> dict:
     """Convert an OpenAPI 3.1.x schema into a 3.0.3-compatible one for Open WebUI."""
     spec["openapi"] = "3.0.3"
@@ -187,6 +248,7 @@ def downgrade_31_to_30(spec: dict) -> dict:
     _rewrite_refs(spec)
     _prune_definitions(spec)
     _apply_overlay(spec)
+    _cache["stats"] = _apply_enums(spec)
     return spec
 
 
@@ -218,6 +280,8 @@ async def health():
         "cached": _cache["spec"] is not None,
         "tools_filtered": bool(TOOLS_ALLOW or TOOLS_DENY),
         "descriptions_overridden": OVERRIDE_DESCRIPTIONS,
+        "enum_max": ENUM_MAX,
+        "enum_stats": _cache["stats"],
     }
 
 

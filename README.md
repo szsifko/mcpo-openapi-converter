@@ -5,8 +5,8 @@ as an OpenAPI **3.1.0** schema) and **Open WebUI**, which can only parse OpenAPI
 Without this service the Smart Home connector shows up in the UI but loads **zero functions**
 into the model.
 
-Beyond the downgrade it trims the exposed tool set and shortens tool/parameter descriptions,
-which cuts the prompt footprint of every request.
+Beyond the downgrade it trims the exposed tool set, trims enum lists and shortens
+tool/parameter descriptions, which cuts the prompt footprint of every request.
 
 ## How it works
 
@@ -16,8 +16,10 @@ which cuts the prompt footprint of every request.
     `type: [..., "null"]` → `type` + `nullable: true`
   - `$ref` values are rewritten recursively (not by string replacement)
   - unreferenced definitions are pruned, so removed tools stop costing tokens
-  - tools blocked via `TOOLS_ALLOW` / `TOOLS_DENY` are removed from the spec
+  - tools blocked via `DEFAULT_TOOLS_DENY`, `TOOLS_ALLOW` or `TOOLS_DENY` are removed from the spec
   - tool and parameter descriptions are replaced with the curated texts from `descriptions.py`
+  - enum lists are trimmed to the curated subsets from `descriptions.py`; with `ENUM_MAX` set,
+    oversized uncurated enums are moved into the parameter description instead
 - Everything else (`POST /HassTurnOn`, `/GetLiveContext`, …) is proxied unchanged to the upstream
   mcpo server. Tools that are not exposed are refused with `404`, so the model cannot call them
   from stale conversation memory.
@@ -32,26 +34,39 @@ which cuts the prompt footprint of every request.
 | `UPSTREAM` | yes | – | base URL of the upstream mcpo tool server (e.g. `http://<stack-host>:8001/homeassistant`) |
 | `API_KEY` | optional | empty | bearer key; also forwarded to the upstream server when set |
 | `CACHE_TTL` | optional | `300` | spec cache in seconds (`0` disables caching) |
-| `TOOLS_DENY` | optional | empty | comma-separated tool names to hide, e.g. `HassCancelAllTimers,HassStopMoving` |
-| `TOOLS_ALLOW` | optional | empty | if set, only these tools stay exposed (overrides `TOOLS_DENY`) |
+| `TOOLS_DENY` | optional | see note | comma-separated tool names to hide, *in addition to* the built-in defaults |
+| `TOOLS_ALLOW` | optional | empty | if set, only these tools stay exposed; overrides every deny list |
 | `OVERRIDE_DESCRIPTIONS` | optional | `1` | apply the curated texts from `descriptions.py` |
+| `ENUM_MAX` | optional | `0` | inline enums with more than this many values; `0` keeps them (only curated lists are trimmed) |
 | `DROP_SERVERS` | optional | `0` | drop upstream `servers[]` from the spec (test once before enabling) |
+
+Built-in denied tools (no config needed): `HassCancelAllTimers`, `HassStopMoving`,
+`HassVacuumReturnToBase`. Set `TOOLS_ALLOW` to bring any of them back.
 
 `UPSTREAM` has no default on purpose: an unset value returns a clear `503` instead of proxying to an
 unexpected host. In the compose stack it is derived from `STACK_HOST_IP` in `.env`.
 
 ## Trimming the tool set
 
-Start from the current spec and decide which tools the assistant really needs:
+`curl -s http://127.0.0.1:9099/` reports what is active. To see which tools are still exposed:
 
 ```bash
 curl -s -H "Authorization: Bearer <key>" http://127.0.0.1:9099/openapi.json \
   | python -c "import json,sys; print(' '.join(json.load(sys.stdin)['paths']))"
 ```
 
-Then list the ones you want gone, e.g. `TOOLS_DENY="HassCancelAllTimers,HassStopMoving,HassSetPosition"`.
-Descriptions live in `descriptions.py`; unknown tools there are ignored, so the file is safe to
-edit and extend.
+Descriptions and enum subsets live in `descriptions.py`; unknown tools, parameters and enum values
+are ignored, so the file is safe to edit and extend.
+
+## Finding the token hotspots
+
+```bash
+python tools/analyze_spec.py http://127.0.0.1:9099/openapi.json \
+  --header "Authorization: Bearer <key>" --top 25
+```
+
+Prints every parameter schema sorted by serialized size (the part that ends up in the model
+prompt), with a rough token estimate. Use it to decide which list gets curated next.
 
 ## Deploy (mcpo host, port 9099)
 
@@ -62,7 +77,6 @@ docker run -d --name mcpo-openapi-converter --restart unless-stopped \
   -p 9099:9099 \
   -e UPSTREAM=http://<stack-host>:8001/homeassistant \
   -e API_KEY="<your-secret-key>" \
-  -e TOOLS_DENY="HassCancelAllTimers,HassStopMoving" \
   mcpo-openapi-converter
 ```
 

@@ -4,6 +4,10 @@ Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 
 and forwards all other requests to the upstream mcpo server unchanged.
 An optional API key (API_KEY env var) guards every endpoint except "/"; when set, the
 same key is also presented to the upstream server so chained setups keep working.
+
+The upstream base URL comes from the environment only - no default with a real
+address is baked in, so a misconfigured deployment fails loudly instead of
+proxying somewhere unexpected.
 """
 import json
 import os
@@ -13,7 +17,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-UPSTREAM = os.environ.get("UPSTREAM", "http://192.168.50.105:8001/homeassistant")
+UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
 API_KEY = os.environ.get("API_KEY", "")
 
@@ -78,11 +82,17 @@ async def api_key_guard(request: Request, call_next):
 
 @app.get("/")
 async def health():
-    return {"ok": True, "upstream": UPSTREAM, "cached": _cache["spec"] is not None}
+    return {
+        "ok": bool(UPSTREAM),
+        "upstream": UPSTREAM or "UPSTREAM not configured",
+        "cached": _cache["spec"] is not None,
+    }
 
 
 @app.get("/openapi.json")
 async def get_openapi():
+    if not UPSTREAM:
+        return JSONResponse({"error": "UPSTREAM not configured"}, status_code=503)
     now = time.time()
     if CACHE_TTL > 0 and _cache["spec"] and now - _cache["ts"] < CACHE_TTL:
         return JSONResponse(_cache["spec"])
@@ -102,6 +112,8 @@ _STRIP_RESP = {"content-encoding", "content-length", "transfer-encoding"}
 
 @app.api_route("/{path:path}", methods=["POST", "GET", "PUT", "PATCH", "DELETE"])
 async def proxy(path: str, request: Request):
+    if not UPSTREAM:
+        return JSONResponse({"error": "UPSTREAM not configured"}, status_code=503)
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _STRIP_REQ}
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.request(

@@ -4,12 +4,13 @@
 Curation without a live spec is guesswork - this shows where the tokens actually sit,
 so you can decide which parameter gets trimmed next. Local $ref chains are followed,
 otherwise every parameter of a mcpo spec would be hidden behind
-"#/components/schemas/<Tool>_form_model".
+"#/components/schemas/<Tool>_form_model". Enums are reported where they really live:
+for list parameters that is inside "items", not on the parameter itself.
 
 Usage:
     python tools/analyze_spec.py http://127.0.0.1:9099/openapi.json \
-        --header "Authorization: Bearer <key>" --top 25
-    python tools/analyze_spec.py spec.json --sections
+        --header "Authorization: Bearer <key>" --top 25 --sections
+    python tools/analyze_spec.py spec.json --enums
 
 The size is the serialized JSON length of each block, which is what ends up in the
 model prompt. The token column is a rough estimate (chars / 4).
@@ -48,6 +49,19 @@ def deref(node, spec: dict):
     return node
 
 
+def enum_values(node, spec: dict):
+    """Return the enum list of a node, looking in items for list parameters."""
+    node = deref(node, spec)
+    if not isinstance(node, dict):
+        return None
+    if isinstance(node.get("enum"), list):
+        return node["enum"]
+    items = node.get("items")
+    if isinstance(items, dict) and isinstance(items.get("enum"), list):
+        return items["enum"]
+    return None
+
+
 def sub_schemas(node, spec: dict, prefix=""):
     """Yield (dotted_name, schema_node) for every property below node."""
     node = deref(node, spec)
@@ -79,13 +93,15 @@ def iter_params(spec: dict):
 
 def summary(node, spec: dict) -> str:
     """Short label for a schema node: enum size, type, or the resolution result."""
-    node = deref(node, spec)
-    if isinstance(node, dict):
-        values = node.get("enum")
-        if isinstance(values, list):
-            return f"enum({len(values)})"
-        return str(node.get("type", "schema"))
-    return type(node).__name__
+    values = enum_values(node, spec)
+    if values is not None:
+        resolved = deref(node, spec)
+        where = "enum" if isinstance(resolved.get("enum"), list) else "array-enum"
+        return f"{where}({len(values)})"
+    resolved = deref(node, spec)
+    if isinstance(resolved, dict):
+        return str(resolved.get("type", "schema"))
+    return type(resolved).__name__
 
 
 def section_sizes(spec: dict):
@@ -110,6 +126,11 @@ def main() -> None:
         help="also rank whole operations and components instead of parameters only",
     )
     parser.add_argument(
+        "--enums",
+        action="store_true",
+        help="list every enum with its values instead of the size ranking",
+    )
+    parser.add_argument(
         "--header",
         action="append",
         default=[],
@@ -123,12 +144,18 @@ def main() -> None:
         headers[key.strip()] = value.strip()
 
     spec = load(args.source, headers)
-    total_spec = len(json.dumps(spec))
+    found = [(tool, dotted, enum_values(node, spec)) for tool, dotted, node in iter_params(spec)]
+
+    if args.enums:
+        for tool, dotted, values in sorted(found, key=lambda row: -(len(row[2]) if row[2] else 0)):
+            if values:
+                print(f"{len(values):>3}  {tool}.{dotted}: {', '.join(map(str, values))}")
+        return
 
     rows = sorted(
         (
             (len(json.dumps(node)), tool, dotted, summary(node, spec))
-            for tool, dotted, node in iter_params(spec)
+            for (tool, dotted, _), (_, _, node) in zip(found, iter_params(spec))
         ),
         reverse=True,
     )
@@ -141,7 +168,7 @@ def main() -> None:
             f"\nparams: {total} chars (~{total // 4} tokens) "
             f"across {len(rows)} params in {len(spec.get('paths', {}))} tools"
         )
-        enums = [row for row in rows if row[3].startswith("enum(")]
+        enums = [row for row in rows if "enum(" in row[3]]
         if enums:
             biggest = enums[0]
             print(f"biggest enum: {biggest[1]}.{biggest[2]} {biggest[3]}")
@@ -153,7 +180,7 @@ def main() -> None:
         for label, size in sorted(section_sizes(spec), key=lambda row: -row[1])[: args.top]:
             print(f"{size:>6}  {size // 4:>5}  {label}")
 
-    print(f"\nwhole spec: {total_spec} chars (~{total_spec // 4} tokens)")
+    print(f"\nwhole spec: {len(json.dumps(spec))} chars (~{len(json.dumps(spec)) // 4} tokens)")
 
 
 if __name__ == "__main__":

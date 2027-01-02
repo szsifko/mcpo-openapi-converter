@@ -5,9 +5,11 @@ trims the exposed tool set (TOOLS_ALLOW / TOOLS_DENY plus the built-in defaults)
 the operations, trims enum lists and rewrites tool and parameter descriptions from
 descriptions.py, then forwards all other requests to the upstream mcpo server unchanged.
 
-Local $ref chains are followed before any rewriting: mcpo exposes each tool form as
-"#/components/schemas/<Tool>_form_model", so anything that only walks "properties"
-silently misses every parameter.
+Two mcpo-specific details drive the rewriting:
+  * every tool form hides behind "#/components/schemas/<Tool>_form_model", so local $ref
+    chains are followed before touching anything;
+  * list parameters (device_class, domain) carry their enum inside "items", not on the
+    parameter itself.
 
 An optional API key (API_KEY env var) guards every endpoint except "/"; when set, the
 same key is also presented to the upstream server so chained setups keep working.
@@ -57,7 +59,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await app.state.client.aclose()
+        await app.state.client.close()
 
 
 # openapi_url=None disables FastAPI's built-in 3.1.x schema route so our own
@@ -198,9 +200,21 @@ def _apply_overlay(spec: dict) -> None:
                 _relabel_params(operation, params, spec)
 
 
-def _inline_enum(prop: dict) -> None:
-    """Move an oversized enum into the description and drop the list itself."""
-    values = ", ".join(str(v) for v in prop.pop("enum"))
+def _enum_holder(prop) -> dict | None:
+    """Return the node that actually carries the enum: the property or its items."""
+    if not isinstance(prop, dict):
+        return None
+    if isinstance(prop.get("enum"), list):
+        return prop
+    items = prop.get("items")
+    if isinstance(items, dict) and isinstance(items.get("enum"), list):
+        return items
+    return None
+
+
+def _inline_enum(prop: dict, holder: dict) -> None:
+    """Move an oversized enum into the parameter description and drop the list."""
+    values = ", ".join(str(v) for v in holder.pop("enum"))
     note = f"One of: {values}."
     existing = prop.get("description")
     prop["description"] = f"{existing} {note}".strip() if existing else note
@@ -213,21 +227,20 @@ def _trim_enums_in(node, curated: dict, counters: dict, spec: dict) -> None:
         properties = node.get("properties")
         if isinstance(properties, dict):
             for name, prop in properties.items():
-                if not isinstance(prop, dict):
+                holder = _enum_holder(prop)
+                if holder is None:
                     continue
-                values = prop.get("enum")
-                if not isinstance(values, list):
-                    continue
+                values = holder["enum"]
                 keep = curated.get(name)
                 if keep:
                     trimmed = [v for v in values if v in keep]
                     if trimmed and len(trimmed) < len(values):
-                        prop["enum"] = trimmed
+                        holder["enum"] = trimmed
                         counters["enums_trimmed"] = counters.get("enums_trimmed", 0) + (
                             len(values) - len(trimmed)
                         )
                 elif ENUM_MAX and len(values) > ENUM_MAX:
-                    _inline_enum(prop)
+                    _inline_enum(prop, holder)
                     counters["enums_inlined"] = counters.get("enums_inlined", 0) + 1
         for value in list(node.values()):
             _trim_enums_in(value, curated, counters, spec)

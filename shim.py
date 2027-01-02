@@ -2,8 +2,9 @@
 
 Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x),
 trims the exposed tool set (TOOLS_ALLOW / TOOLS_DENY plus the built-in defaults), slims
-the operations, trims enum lists and rewrites tool and parameter descriptions from
-descriptions.py, then forwards all other requests to the upstream mcpo server unchanged.
+the operations, drops curated parameters, strips cosmetic titles, trims enum lists and
+rewrites tool and parameter descriptions from descriptions.py, then forwards all other
+requests to the upstream mcpo server unchanged.
 
 Two mcpo-specific details drive the rewriting:
   * every tool form hides behind "#/components/schemas/<Tool>_form_model", so local $ref
@@ -34,6 +35,7 @@ UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
 API_KEY = os.environ.get("API_KEY", "")
 OVERRIDE_DESCRIPTIONS = os.environ.get("OVERRIDE_DESCRIPTIONS", "1") == "1"
+STRIP_TITLES = os.environ.get("STRIP_TITLES", "1") == "1"
 DROP_SERVERS = os.environ.get("DROP_SERVERS", "0") == "1"
 SLIM_OPERATIONS = os.environ.get("SLIM_OPERATIONS", "1") == "1"
 ENUM_MAX = int(os.environ.get("ENUM_MAX", "0"))  # 0 = only curated lists are trimmed
@@ -50,6 +52,7 @@ TOOLS_ALLOW = {t.strip() for t in os.environ.get("TOOLS_ALLOW", "").split(",") i
 TOOLS_DENY = DEFAULT_TOOLS_DENY | {
     t.strip() for t in os.environ.get("TOOLS_DENY", "").split(",") if t.strip()
 }
+DROP_PARAMS = {p.strip() for p in os.environ.get("DROP_PARAMS", "").split(",") if p.strip()}
 
 
 @asynccontextmanager
@@ -59,7 +62,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await app.state.client.close()
+        await app.state.client.aclose()
 
 
 # openapi_url=None disables FastAPI's built-in 3.1.x schema route so our own
@@ -165,6 +168,17 @@ def _slim_operations(spec: dict) -> None:
                 operation["responses"] = {"200": {"description": "OK"}}
 
 
+def _strip_titles(node) -> None:
+    """Drop JSON-Schema title fields: Pydantic cosmetics the model never reads."""
+    if isinstance(node, dict):
+        node.pop("title", None)
+        for value in list(node.values()):
+            _strip_titles(value)
+    elif isinstance(node, list):
+        for item in node:
+            _strip_titles(item)
+
+
 def _relabel_params(node, params: dict, spec: dict) -> None:
     """Set descriptions on every named property found below this node."""
     node = _deref(node, spec)
@@ -263,6 +277,40 @@ def _apply_enums(spec: dict) -> dict:
     return counters
 
 
+def _drop_named_params(node, names: set, counters: dict, spec: dict) -> None:
+    """Remove named parameters and their entries in 'required' from a form schema."""
+    node = _deref(node, spec)
+    if isinstance(node, dict):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name in list(properties):
+                if name in names:
+                    del properties[name]
+                    counters["params_dropped"] = counters.get("params_dropped", 0) + 1
+            required = node.get("required")
+            if isinstance(required, list):
+                node["required"] = [r for r in required if r not in names]
+        for value in list(node.values()):
+            _drop_named_params(value, names, counters, spec)
+    elif isinstance(node, list):
+        for item in node:
+            _drop_named_params(item, names, counters, spec)
+
+
+def _apply_param_drops(spec: dict) -> dict:
+    """Drop parameters curated away per tool, plus the global DROP_PARAMS set."""
+    counters: dict = {}
+    for path, item in spec.get("paths", {}).items():
+        overlay = TOOL_OVERLAY.get(_tool_name(path)) or {}
+        names = set(overlay.get("drop_params") or ()) | DROP_PARAMS
+        if not names or not isinstance(item, dict):
+            continue
+        for operation in item.values():
+            if isinstance(operation, dict):
+                _drop_named_params(operation, names, counters, spec)
+    return counters
+
+
 def _prune_components(spec: dict) -> None:
     """Drop component schemas nothing references any more (after filtering/slimming)."""
     components = spec.get("components")
@@ -318,6 +366,12 @@ def downgrade_31_to_30(spec: dict) -> dict:
     _slim_operations(spec)
     _apply_overlay(spec)
     stats = _apply_enums(spec)
+    stats.update(_apply_param_drops(spec))
+    if STRIP_TITLES:
+        # info.title stays: it names the spec in the UI.
+        for key, value in spec.items():
+            if key != "info":
+                _strip_titles(value)
     _prune_components(spec)
     _cache["stats"] = stats
     return spec
@@ -352,6 +406,7 @@ async def health():
         "tools_filtered": bool(TOOLS_ALLOW or TOOLS_DENY),
         "descriptions_overridden": OVERRIDE_DESCRIPTIONS,
         "slim_operations": SLIM_OPERATIONS,
+        "strip_titles": STRIP_TITLES,
         "enum_max": ENUM_MAX,
         "spec_bytes": len(json.dumps(_cache["spec"])) if _cache["spec"] else 0,
         "enum_stats": _cache["stats"],

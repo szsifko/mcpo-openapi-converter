@@ -1,7 +1,10 @@
-"""OpenAPI 3.1 -> 3.0.3 converter and proxy for the Home Assistant MCP schema.
+"""OpenAPI 3.1 -> 3.0.3 converter and tool-curating proxy for the Home Assistant MCP schema.
 
-Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x)
-and forwards all other requests to the upstream mcpo server unchanged.
+Serves a converted OpenAPI 3.0.3 spec at /openapi.json (Open WebUI cannot parse 3.1.x),
+trims the exposed tool set (TOOLS_ALLOW / TOOLS_DENY) and rewrites tool and parameter
+descriptions from descriptions.py, then forwards all other requests to the upstream
+mcpo server unchanged.
+
 An optional API key (API_KEY env var) guards every endpoint except "/"; when set, the
 same key is also presented to the upstream server so chained setups keep working.
 
@@ -11,53 +14,180 @@ proxying somewhere unexpected.
 """
 import json
 import os
+import secrets
 import time
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from descriptions import TOOL_OVERLAY
+
 UPSTREAM = os.environ.get("UPSTREAM", "").rstrip("/")
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))  # seconds; 0 = never cache
 API_KEY = os.environ.get("API_KEY", "")
+TOOLS_ALLOW = {t.strip() for t in os.environ.get("TOOLS_ALLOW", "").split(",") if t.strip()}
+TOOLS_DENY = {t.strip() for t in os.environ.get("TOOLS_DENY", "").split(",") if t.strip()}
+OVERRIDE_DESCRIPTIONS = os.environ.get("OVERRIDE_DESCRIPTIONS", "1") == "1"
+DROP_SERVERS = os.environ.get("DROP_SERVERS", "0") == "1"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # One shared client keeps the upstream connection pool alive between tool calls.
+    app.state.client = httpx.AsyncClient(timeout=120)
+    try:
+        yield
+    finally:
+        await app.state.client.aclose()
+
 
 # openapi_url=None disables FastAPI's built-in 3.1.x schema route so our own
 # /openapi.json handler (static conversion of the upstream spec) wins.
-app = FastAPI(title="mcpo-openapi-converter (3.1.0 -> 3.0.3)", openapi_url=None)
+app = FastAPI(
+    title="mcpo-openapi-converter (3.1.0 -> 3.0.3)",
+    openapi_url=None,
+    lifespan=lifespan,
+)
 
 _cache = {"ts": 0.0, "spec": None}
+
+
+def _tool_name(path: str) -> str:
+    """Return the first path segment, i.e. the tool name of a spec or request path."""
+    return path.strip("/").split("/")[0]
+
+
+def _is_denied(path: str) -> bool:
+    """Return True when the tool behind this path must not be exposed."""
+    tool = _tool_name(path)
+    if TOOLS_ALLOW:
+        return tool not in TOOLS_ALLOW
+    return tool in TOOLS_DENY
+
+
+def _filter_tools(spec: dict) -> None:
+    """Remove blocked tools from the exposed spec."""
+    if not TOOLS_ALLOW and not TOOLS_DENY:
+        return
+    paths = spec.get("paths", {})
+    for path in [p for p in paths if _is_denied(p)]:
+        del paths[path]
+
+
+def _normalize_types(node) -> None:
+    """Rewrite 3.1 constructs Open WebUI cannot parse: type:["x","null"] and examples[]."""
+    if isinstance(node, dict):
+        types = node.get("type")
+        if isinstance(types, list):
+            non_null = [t for t in types if t != "null"]
+            if "null" in types:
+                node["nullable"] = True  # keep nullability instead of dropping it
+            if len(non_null) == 1:
+                node["type"] = non_null[0]
+            elif non_null:
+                node["type"] = non_null
+            else:
+                node.pop("type", None)
+        if isinstance(node.get("examples"), list) and node["examples"]:
+            node.setdefault("example", node["examples"][0])
+            del node["examples"]
+        for value in list(node.values()):
+            _normalize_types(value)
+    elif isinstance(node, list):
+        for item in node:
+            _normalize_types(item)
+
+
+def _rewrite_refs(node) -> None:
+    """Rewrite 3.1 $defs references, without touching text that merely mentions them."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            node["$ref"] = "#/components/definitions/" + ref[len("#/$defs/"):]
+        for value in node.values():
+            _rewrite_refs(value)
+    elif isinstance(node, list):
+        for item in node:
+            _rewrite_refs(item)
+
+
+def _prune_definitions(spec: dict) -> None:
+    """Drop definitions that are no longer referenced, e.g. after tool filtering."""
+    components = spec.setdefault("components", {})
+    definitions = components.pop("definitions", None)
+    if not isinstance(definitions, dict):
+        return
+    needed, queue = set(), [spec]
+    while queue:
+        node = queue.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/definitions/"):
+                name = ref[len("#/components/definitions/"):]
+                if name not in needed and name in definitions:
+                    needed.add(name)
+                    queue.append(definitions[name])
+            queue.extend(node.values())
+        elif isinstance(node, list):
+            queue.extend(node)
+    for name in [n for n in definitions if n not in needed]:
+        del definitions[name]
+    components["definitions"] = definitions
+
+
+def _relabel_params(node, params: dict) -> None:
+    """Set descriptions on every named property found below this node."""
+    if isinstance(node, dict):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for key, text in params.items():
+                prop = properties.get(key)
+                if isinstance(prop, dict):
+                    prop["description"] = text
+        for value in list(node.values()):
+            _relabel_params(value, params)
+    elif isinstance(node, list):
+        for item in node:
+            _relabel_params(item, params)
+
+
+def _apply_overlay(spec: dict) -> None:
+    """Replace tool and parameter descriptions with the curated short versions."""
+    if not OVERRIDE_DESCRIPTIONS:
+        return
+    for path, item in spec.get("paths", {}).items():
+        overlay = TOOL_OVERLAY.get(_tool_name(path))
+        if not isinstance(overlay, dict) or not isinstance(item, dict):
+            continue
+        for operation in item.values():
+            if not isinstance(operation, dict):
+                continue
+            if overlay.get("description"):
+                operation["description"] = overlay["description"]
+            params = overlay.get("params")
+            if isinstance(params, dict):
+                _relabel_params(operation, params)
 
 
 def downgrade_31_to_30(spec: dict) -> dict:
     """Convert an OpenAPI 3.1.x schema into a 3.0.3-compatible one for Open WebUI."""
     spec["openapi"] = "3.0.3"
-
-    comps = spec.setdefault("components", {})
-    defs = comps.pop("$defs", None)  # 3.1: $defs -> 3.0: components/definitions
+    components = spec.setdefault("components", {})
+    defs = components.pop("$defs", None)  # 3.1: $defs -> 3.0: components/definitions
     if defs is not None:
-        comps["definitions"] = defs
+        components["definitions"] = defs
+    if DROP_SERVERS:
+        # Upstream servers[] would point the client at the mcpo host instead of this proxy.
+        spec.pop("servers", None)
 
-    def fix(node):
-        if isinstance(node, dict):
-            if isinstance(node.get("examples"), list) and node["examples"]:
-                node.setdefault("example", node["examples"][0])  # 3.1 examples[] -> 3.0 example
-                del node["examples"]
-            t = node.get("type")
-            if isinstance(t, list):  # flatten type:["string","null"]
-                t2 = [x for x in t if x != "null"]
-                if len(t2) == 1:
-                    node["type"] = t2[0]
-                elif t2:
-                    node["type"] = t2
-            for v in list(node.values()):
-                fix(v)
-        elif isinstance(node, list):
-            for i in node:
-                fix(i)
-
-    fix(spec)
-    text = json.dumps(spec).replace("#/$defs/", "#/components/definitions/")
-    return json.loads(text)
+    _filter_tools(spec)
+    _normalize_types(spec)
+    _rewrite_refs(spec)
+    _prune_definitions(spec)
+    _apply_overlay(spec)
+    return spec
 
 
 def _presented_token(request: Request) -> str:
@@ -75,7 +205,7 @@ def _presented_token(request: Request) -> str:
 async def api_key_guard(request: Request, call_next):
     # Require the configured API key on every endpoint except the health check.
     if API_KEY and request.url.path != "/":
-        if _presented_token(request) != API_KEY:
+        if not secrets.compare_digest(_presented_token(request), API_KEY):
             return Response(content="Unauthorized", status_code=401)
     return await call_next(request)
 
@@ -86,6 +216,8 @@ async def health():
         "ok": bool(UPSTREAM),
         "upstream": UPSTREAM or "UPSTREAM not configured",
         "cached": _cache["spec"] is not None,
+        "tools_filtered": bool(TOOLS_ALLOW or TOOLS_DENY),
+        "descriptions_overridden": OVERRIDE_DESCRIPTIONS,
     }
 
 
@@ -97,16 +229,23 @@ async def get_openapi():
     if CACHE_TTL > 0 and _cache["spec"] and now - _cache["ts"] < CACHE_TTL:
         return JSONResponse(_cache["spec"])
     headers = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
-    async with httpx.AsyncClient(timeout=15) as client:
-        r = await client.get(f"{UPSTREAM}/openapi.json", headers=headers)
+    try:
+        r = await app.state.client.get(
+            f"{UPSTREAM}/openapi.json", headers=headers, timeout=15
+        )
         r.raise_for_status()
         spec = downgrade_31_to_30(r.json())
+    except (httpx.HTTPError, json.JSONDecodeError) as exc:
+        # Do not leak upstream details, but name the failure class.
+        return JSONResponse(
+            {"error": f"upstream spec unavailable: {type(exc).__name__}"},
+            status_code=502,
+        )
     _cache["ts"], _cache["spec"] = now, spec
     return JSONResponse(spec)
 
 
-_STRIP_REQ = {"host", "content-length", "connection", "keep-alive",
-              "transfer-encoding", "upgrade", "te", "trailer", "accept-encoding"}
+_STRIP_REQ = {"host", "content-length", "connection", "accept-encoding"}
 _STRIP_RESP = {"content-encoding", "content-length", "transfer-encoding"}
 
 
@@ -114,14 +253,23 @@ _STRIP_RESP = {"content-encoding", "content-length", "transfer-encoding"}
 async def proxy(path: str, request: Request):
     if not UPSTREAM:
         return JSONResponse({"error": "UPSTREAM not configured"}, status_code=503)
+    if _is_denied(path):
+        # The tool is not in the exposed spec; refuse calls that still arrive from memory.
+        return JSONResponse(
+            {"error": f"tool '{_tool_name(path)}' is not exposed"}, status_code=404
+        )
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _STRIP_REQ}
-    async with httpx.AsyncClient(timeout=120) as client:
-        r = await client.request(
+    try:
+        r = await app.state.client.request(
             request.method,
             f"{UPSTREAM}/{path}",
             headers=headers,
             content=await request.body(),
             params=dict(request.query_params),
+        )
+    except httpx.HTTPError as exc:
+        return JSONResponse(
+            {"error": f"upstream request failed: {type(exc).__name__}"}, status_code=502
         )
     resp_headers = {k: v for k, v in r.headers.items() if k.lower() not in _STRIP_RESP}
     return Response(content=r.content, status_code=r.status_code, headers=resp_headers)
